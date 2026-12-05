@@ -35,11 +35,15 @@ fn version(tag: &str) -> Option<(u32, u32, u32)> {
 
 pub fn available() -> Result<Option<Release>, String> {
     let result = (|| {
-        let Some(bytes) = crate::github::download(
-            &format!("https://api.github.com/repos/{REPO}/releases/latest"),
-            2 * 1024 * 1024,
-        )?
-        else {
+        let manifest = format!("https://github.com/{REPO}/releases/latest/download/update.json");
+        let bytes = match crate::github::download(&manifest, 64 * 1024) {
+            Ok(Some(bytes)) => Some(bytes),
+            _ => crate::github::download(
+                &format!("https://api.github.com/repos/{REPO}/releases/latest"),
+                2 * 1024 * 1024,
+            )?,
+        };
+        let Some(bytes) = bytes else {
             return Ok(None);
         };
         let release: Release = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;

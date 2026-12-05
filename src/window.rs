@@ -12,9 +12,15 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
-    Graphics::Gdi::{COLOR_WINDOW, CreateFontW, DeleteObject, HFONT},
+    Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*},
     System::LibraryLoader::GetModuleHandleW,
-    UI::{Controls::EM_LIMITTEXT, HiDpi::*, WindowsAndMessaging::*},
+    UI::{
+        Controls::{
+            DRAWITEMSTRUCT, EM_LIMITTEXT, EM_SETCUEBANNER, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED,
+        },
+        HiDpi::*,
+        WindowsAndMessaging::*,
+    },
 };
 
 const REPO: usize = 100;
@@ -31,6 +37,21 @@ const BROWSER: usize = 110;
 const DETAIL: usize = 111;
 const STATUS: usize = 112;
 const IDS: std::ops::RangeInclusive<usize> = REPO..=STATUS;
+const BG: u32 = 0x231911;
+const SURFACE: u32 = 0x382a1d;
+const TEXT: u32 = 0xf3e9de;
+const ACCENT: u32 = 0x368088;
+
+fn brush(color: u32) -> HBRUSH {
+    static BG_BRUSH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    static SURFACE_BRUSH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *if color == BG {
+        &BG_BRUSH
+    } else {
+        &SURFACE_BRUSH
+    }
+    .get_or_init(|| unsafe { CreateSolidBrush(color) as usize }) as HBRUSH
+}
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -105,6 +126,8 @@ struct App {
     release: Option<update::Release>,
     sender: mpsc::Sender<Event>,
     events: mpsc::Receiver<Event>,
+    next_update: std::time::Instant,
+    update_busy: bool,
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -188,7 +211,14 @@ impl App {
                     0,
                     wide(class).as_ptr(),
                     wide(caption).as_ptr(),
-                    WS_CHILD | WS_TABSTOP | extra,
+                    WS_CHILD
+                        | WS_TABSTOP
+                        | extra
+                        | if class == "BUTTON" && extra == 0 {
+                            BS_OWNERDRAW as u32
+                        } else {
+                            0
+                        },
                     0,
                     0,
                     0,
@@ -205,6 +235,12 @@ impl App {
         }
         set_text(child(hwnd, REPO), &settings.repo);
         send(child(hwnd, REPO), EM_LIMITTEXT, 201, 0);
+        send(
+            child(hwnd, REPO),
+            EM_SETCUEBANNER,
+            1,
+            wide("владелец/репозиторий").as_ptr() as LPARAM,
+        );
         set_check(child(hwnd, AUTH), settings.auth);
         set_check(child(hwnd, CLOSED), settings.closed);
         set_check(child(hwnd, AUTO), settings.auto);
@@ -220,6 +256,8 @@ impl App {
             release: None,
             sender,
             events,
+            next_update: std::time::Instant::now(),
+            update_busy: false,
         };
         app.set_font();
         app.status("Укажите репозиторий в формате владелец/репозиторий.");
@@ -365,12 +403,18 @@ impl App {
         self.run(move || Event::Comments(generation, github::comments(&repo, number, auth)));
     }
 
-    fn check_updates(&self) {
+    fn check_updates(&mut self) {
+        if self.update_busy {
+            return;
+        }
+        self.update_busy = true;
+        set_text(self.control(UPDATE), "Проверяю…");
         enable(self.control(UPDATE), false);
         self.run(|| Event::Update(update::available()));
     }
 
-    fn install(&self, release: update::Release) {
+    fn install(&mut self, release: update::Release) {
+        self.update_busy = true;
         enable(self.control(UPDATE), false);
         self.status("Скачиваю и проверяю обновление…");
         self.run(move || Event::Install(update::stage(&release)));
@@ -434,6 +478,10 @@ impl App {
             }
             Event::Comments(..) => {}
             Event::Update(result) => {
+                self.update_busy = false;
+                let delay = if result.is_err() { 45 } else { 15 * 60 };
+                self.next_update =
+                    std::time::Instant::now() + std::time::Duration::from_secs(delay);
                 enable(self.control(UPDATE), true);
                 match result {
                     Ok(Some(release)) => {
@@ -464,6 +512,9 @@ impl App {
                     }
                 }
                 Err(error) => {
+                    self.update_busy = false;
+                    self.next_update =
+                        std::time::Instant::now() + std::time::Duration::from_secs(45);
                     enable(self.control(UPDATE), true);
                     self.status(&error);
                 }
@@ -533,6 +584,57 @@ impl App {
 }
 
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if matches!(
+        msg,
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN
+    ) {
+        let surface = msg != WM_CTLCOLORSTATIC || lp as HWND == child(hwnd, DETAIL);
+        unsafe {
+            SetTextColor(wp as HDC, TEXT);
+            SetBkColor(wp as HDC, if surface { SURFACE } else { BG });
+        }
+        return brush(if surface { SURFACE } else { BG }) as LRESULT;
+    }
+    if msg == WM_DRAWITEM {
+        let item = unsafe { &*(lp as *const DRAWITEMSTRUCT) };
+        let mut rect = item.rcItem;
+        let color = if item.itemState & ODS_SELECTED != 0 {
+            0x664c39
+        } else if item.CtlID == OPEN as u32 && item.itemState & ODS_DISABLED == 0 {
+            ACCENT
+        } else {
+            SURFACE
+        };
+        unsafe {
+            let fill = CreateSolidBrush(color);
+            FillRect(item.hDC, &rect, fill);
+            DeleteObject(fill);
+            let font = send(item.hwndItem, WM_GETFONT, 0, 0);
+            let previous = SelectObject(item.hDC, font as _);
+            SetTextColor(
+                item.hDC,
+                if item.itemState & ODS_DISABLED == 0 {
+                    TEXT
+                } else {
+                    0x9d8e80
+                },
+            );
+            SetBkMode(item.hDC, TRANSPARENT as i32);
+            let mut caption = wide(&text(item.hwndItem));
+            DrawTextW(
+                item.hDC,
+                caption.as_mut_ptr(),
+                -1,
+                &mut rect,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            SelectObject(item.hDC, previous);
+            if item.itemState & ODS_FOCUS != 0 {
+                DrawFocusRect(item.hDC, &rect);
+            }
+        }
+        return 1;
+    }
     if msg == WM_DESTROY {
         unsafe {
             PostQuitMessage(0);
@@ -575,6 +677,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 while let Ok(event) = app.events.try_recv() {
                     app.event(event);
                 }
+                if app.settings.auto
+                    && !app.update_busy
+                    && std::time::Instant::now() >= app.next_update
+                {
+                    app.check_updates();
+                }
             }
             WM_COMMAND => app.command(wp & 0xffff, (wp >> 16) & 0xffff),
             WM_CLOSE => {
@@ -615,7 +723,8 @@ pub fn open() -> io::Result<()> {
             hInstance: instance,
             lpszClassName: class.as_ptr(),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            hbrBackground: (COLOR_WINDOW + 1) as _,
+            hbrBackground: brush(BG),
+            hIcon: LoadIconW(instance, 101usize as *const u16),
             ..zeroed()
         };
         if RegisterClassW(&wc) == 0 {
@@ -644,6 +753,9 @@ pub fn open() -> io::Result<()> {
         if hwnd.is_null() {
             return Err(io::Error::last_os_error());
         }
+        let dark: i32 = 1;
+        DwmSetWindowAttribute(hwnd, 20, (&dark as *const i32).cast(), 4);
+        send(hwnd, WM_SETICON, ICON_SMALL as usize, wc.hIcon as LPARAM);
         let app = App::create(hwnd, settings)?;
         APP.with(|cell| cell.replace(Some(app)));
         SetTimer(hwnd, 1, 100, None);
