@@ -40,7 +40,7 @@ const IDS: std::ops::RangeInclusive<usize> = REPO..=STATUS;
 const BG: u32 = 0x231911;
 const SURFACE: u32 = 0x382a1d;
 const TEXT: u32 = 0xf3e9de;
-const ACCENT: u32 = 0x368088;
+const ACCENT: u32 = 0xbde071;
 
 fn brush(color: u32) -> HBRUSH {
     static BG_BRUSH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -194,7 +194,7 @@ impl App {
                 LIST,
                 "LISTBOX",
                 "",
-                LBS_NOTIFY as u32 | WS_BORDER | WS_VSCROLL,
+                (LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS) as u32 | WS_VSCROLL,
             ),
             (BACK, button, "К списку", 0),
             (BROWSER, button, "Открыть на GitHub", 0),
@@ -305,6 +305,12 @@ impl App {
             for id in IDS {
                 send(self.control(id), WM_SETFONT, font as usize, 1);
             }
+            send(
+                self.control(LIST),
+                LB_SETITEMHEIGHT,
+                0,
+                (size + 10 * self.dpi() / 96) as LPARAM,
+            );
             if !self.font.is_null() {
                 unsafe {
                     DeleteObject(self.font);
@@ -598,10 +604,14 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     if msg == WM_DRAWITEM {
         let item = unsafe { &*(lp as *const DRAWITEMSTRUCT) };
         let mut rect = item.rcItem;
+        let list = item.CtlID == LIST as u32;
+        let accent = item.CtlID == OPEN as u32 && item.itemState & ODS_DISABLED == 0;
         let color = if item.itemState & ODS_SELECTED != 0 {
             0x664c39
-        } else if item.CtlID == OPEN as u32 && item.itemState & ODS_DISABLED == 0 {
+        } else if accent {
             ACCENT
+        } else if list && item.itemID % 2 == 1 {
+            0x302318
         } else {
             SURFACE
         };
@@ -613,20 +623,44 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let previous = SelectObject(item.hDC, font as _);
             SetTextColor(
                 item.hDC,
-                if item.itemState & ODS_DISABLED == 0 {
+                if accent {
+                    BG
+                } else if item.itemState & ODS_DISABLED == 0 {
                     TEXT
                 } else {
                     0x9d8e80
                 },
             );
             SetBkMode(item.hDC, TRANSPARENT as i32);
-            let mut caption = wide(&text(item.hwndItem));
+            let mut caption = if list && item.itemID != u32::MAX {
+                let length = send(item.hwndItem, LB_GETTEXTLEN, item.itemID as usize, 0);
+                let mut value = vec![0u16; length.max(0) as usize + 1];
+                if length >= 0 {
+                    send(
+                        item.hwndItem,
+                        LB_GETTEXT,
+                        item.itemID as usize,
+                        value.as_mut_ptr() as LPARAM,
+                    );
+                }
+                rect.left += 9 * GetDpiForWindow(hwnd).max(96) as i32 / 96;
+                rect.right -= 7;
+                value
+            } else if list {
+                vec![0]
+            } else {
+                wide(&text(item.hwndItem))
+            };
             DrawTextW(
                 item.hDC,
                 caption.as_mut_ptr(),
                 -1,
                 &mut rect,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                (if list { DT_LEFT } else { DT_CENTER })
+                    | DT_VCENTER
+                    | DT_SINGLELINE
+                    | DT_END_ELLIPSIS
+                    | DT_NOPREFIX,
             );
             SelectObject(item.hDC, previous);
             if item.itemState & ODS_FOCUS != 0 {
