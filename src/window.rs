@@ -36,7 +36,8 @@ const BACK: usize = 109;
 const BROWSER: usize = 110;
 const DETAIL: usize = 111;
 const STATUS: usize = 112;
-const IDS: std::ops::RangeInclusive<usize> = REPO..=STATUS;
+const NOTICE: usize = 113;
+const IDS: std::ops::RangeInclusive<usize> = REPO..=NOTICE;
 const BG: u32 = 0x231911;
 const SURFACE: u32 = 0x382a1d;
 const TEXT: u32 = 0xf3e9de;
@@ -128,6 +129,9 @@ struct App {
     events: mpsc::Receiver<Event>,
     next_update: std::time::Instant,
     update_busy: bool,
+    manual_check: bool,
+    last_update_error: Option<&'static str>,
+    notice_until: Option<std::time::Instant>,
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -205,6 +209,7 @@ impl App {
                 (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32 | WS_BORDER | WS_VSCROLL,
             ),
             (STATUS, "STATIC", "", 0),
+            (NOTICE, "STATIC", "", 0),
         ] {
             let control = unsafe {
                 CreateWindowExW(
@@ -258,11 +263,14 @@ impl App {
             events,
             next_update: std::time::Instant::now(),
             update_busy: false,
+            manual_check: false,
+            last_update_error: None,
+            notice_until: None,
         };
         app.set_font();
         app.status("Укажите репозиторий в формате владелец/репозиторий.");
         app.layout();
-        app.check_updates();
+        app.check_updates(false);
         if github::valid_repo(&app.settings.repo) {
             app.refresh();
         }
@@ -275,6 +283,19 @@ impl App {
 
     fn status(&self, value: &str) {
         set_text(self.control(STATUS), value);
+    }
+
+    fn notice(&mut self, message: &'static str) {
+        set_text(self.control(NOTICE), message);
+        self.notice_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(8));
+        self.layout();
+    }
+
+    fn clear_notice(&mut self) {
+        if self.notice_until.take().is_some() {
+            set_text(self.control(NOTICE), "");
+            self.layout();
+        }
     }
 
     fn dpi(&self) -> i32 {
@@ -343,7 +364,9 @@ impl App {
             MoveWindow(control, left, top, w.max(1), h.max(1), 1);
             ShowWindow(control, if visible { SW_SHOWNA } else { SW_HIDE });
         };
-        let y = |n| gap + n * (row + gap);
+        let notice_visible = self.notice_until.is_some();
+        let notice_height = if notice_visible { 2 * row + gap } else { 0 };
+        let y = |n| gap + n * (row + gap) + if n >= 4 { notice_height } else { 0 };
         place(REPO, gap, y(0), width - x(96), row, true);
         place(OPEN, gap + width - x(90), y(0), x(90), row, true);
         place(AUTH, gap, y(1), full, row, true);
@@ -352,6 +375,14 @@ impl App {
         place(ZOOM_IN, gap + x(33), y(2), x(90), row, true);
         place(AUTO, gap + x(130), y(2), width - x(130), row, true);
         place(UPDATE, gap, y(3), x(180), row, true);
+        place(
+            NOTICE,
+            gap,
+            y(4) - notice_height,
+            width,
+            2 * row,
+            notice_visible,
+        );
         let detail = self.selected.is_some();
         place(BACK, gap, y(4), x(100), row, detail);
         place(
@@ -362,10 +393,11 @@ impl App {
             row,
             detail || !self.active_repo.is_empty(),
         );
-        let bottom = rect.bottom - row * 2 - gap;
+        let status_height = if notice_visible { row } else { row * 2 };
+        let bottom = rect.bottom - status_height - gap;
         place(LIST, gap, y(5), width, bottom - y(5), !detail);
         place(DETAIL, gap, y(5), width, bottom - y(5), detail);
-        place(STATUS, gap, bottom + gap, width, row * 2, true);
+        place(STATUS, gap, bottom + gap, width, status_height, true);
     }
 
     fn run(&self, job: impl FnOnce() -> Event + Send + 'static) {
@@ -409,11 +441,15 @@ impl App {
         self.run(move || Event::Comments(generation, github::comments(&repo, number, auth)));
     }
 
-    fn check_updates(&mut self) {
+    fn check_updates(&mut self, manual: bool) {
         if self.update_busy {
             return;
         }
         self.update_busy = true;
+        self.manual_check = manual;
+        if manual {
+            self.clear_notice();
+        }
         set_text(self.control(UPDATE), "Проверяю…");
         enable(self.control(UPDATE), false);
         self.run(|| Event::Update(update::available()));
@@ -489,6 +525,10 @@ impl App {
                 self.next_update =
                     std::time::Instant::now() + std::time::Duration::from_secs(delay);
                 enable(self.control(UPDATE), true);
+                if result.is_ok() {
+                    self.last_update_error = None;
+                    self.clear_notice();
+                }
                 match result {
                     Ok(Some(release)) => {
                         set_text(
@@ -506,7 +546,12 @@ impl App {
                     }
                     Err(error) => {
                         set_text(self.control(UPDATE), "Повторить проверку");
-                        self.status(&error);
+                        self.release = None;
+                        let message = update::check_error_message(&error);
+                        if self.manual_check || self.last_update_error != Some(message) {
+                            self.notice(message);
+                        }
+                        self.last_update_error = Some(message);
                     }
                 }
             }
@@ -517,12 +562,13 @@ impl App {
                         PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
                     }
                 }
-                Err(error) => {
+                Err(_) => {
                     self.update_busy = false;
                     self.next_update =
                         std::time::Instant::now() + std::time::Duration::from_secs(45);
                     enable(self.control(UPDATE), true);
-                    self.status(&error);
+                    self.status("");
+                    self.notice("Не удалось установить обновление. Повторите попытку.");
                 }
             },
         }
@@ -547,7 +593,7 @@ impl App {
             }
             UPDATE => match self.release.clone() {
                 Some(release) => self.install(release),
-                None => self.check_updates(),
+                None => self.check_updates(true),
             },
             LIST if code == LBN_SELCHANGE as usize || code == LBN_DBLCLK as usize => self.select(),
             BACK => {
@@ -596,7 +642,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     ) {
         let surface = msg != WM_CTLCOLORSTATIC || lp as HWND == child(hwnd, DETAIL);
         unsafe {
-            SetTextColor(wp as HDC, TEXT);
+            let color = if lp as HWND == child(hwnd, NOTICE) {
+                0x8bc4ff
+            } else {
+                TEXT
+            };
+            SetTextColor(wp as HDC, color);
             SetBkColor(wp as HDC, if surface { SURFACE } else { BG });
         }
         return brush(if surface { SURFACE } else { BG }) as LRESULT;
@@ -711,11 +762,17 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 while let Ok(event) = app.events.try_recv() {
                     app.event(event);
                 }
+                if app
+                    .notice_until
+                    .is_some_and(|until| std::time::Instant::now() >= until)
+                {
+                    app.clear_notice();
+                }
                 if app.settings.auto
                     && !app.update_busy
                     && std::time::Instant::now() >= app.next_update
                 {
-                    app.check_updates();
+                    app.check_updates(false);
                 }
             }
             WM_COMMAND => app.command(wp & 0xffff, (wp >> 16) & 0xffff),
