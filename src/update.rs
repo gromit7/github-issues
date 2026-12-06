@@ -52,6 +52,18 @@ pub fn available() -> Result<Option<Release>, String> {
     result.map_err(|error: String| format!("Проверка обновлений: {error}"))
 }
 
+pub fn check_error_message(error: &str) -> &'static str {
+    if error.contains("403") || error.contains("429") {
+        "GitHub ограничил доступ к обновлениям. Повторите позже."
+    } else if error.contains("curl: (28)") {
+        "GitHub долго не отвечает. Повторите проверку позже."
+    } else if error.contains("curl: (6)") || error.contains("curl: (7)") {
+        "Нет связи с GitHub. Проверьте подключение."
+    } else {
+        "Не удалось проверить обновления. Повторите проверку."
+    }
+}
+
 pub fn stage(release: &Release) -> Result<(), String> {
     let asset = release
         .assets
